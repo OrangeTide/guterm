@@ -73,6 +73,7 @@ enum gut_attr {
     GUT_ATTR_DIM       = 1 << 5,
     GUT_ATTR_HIDDEN    = 1 << 6,
     GUT_ATTR_STRIKE    = 1 << 7,
+    GUT_ATTR_OVERLINE  = 1 << 8,
 };
 
 enum gut_color_type {
@@ -659,8 +660,13 @@ GUT_API const char *gut_error(void);
 #define GUT_VT_MODE_MOUSE_SGR    (1u << 8)
 #define GUT_VT_MODE_FOCUS        (1u << 9)
 #define GUT_VT_MODE_SIXEL_DISPLAY (1u << 10) /* DECSDM: pictures at home */
+#define GUT_VT_MODE_REVERSE      (1u << 11) /* DECSCNM: reverse video */
+#define GUT_VT_MODE_CURSOR_BLINK (1u << 12) /* DECSET 12: cursor blink */
+#define GUT_VT_MODE_SYNC         (1u << 13) /* DECSET 2026: synchronized */
 
 #define GUT_VT_MAX_PARAMS 16
+#define GUT_VT_TITLE_STACK_MAX 16     /* XTWINOPS title stack depth */
+#define GUT_VT_KITTY_STACK_MAX 16     /* kitty keyboard flag stack depth */
 #define GUT_VT_OSC_MAX    (1 << 20)   /* longest OSC string kept */
 
 /* OSC 52 selections */
@@ -741,9 +747,25 @@ struct gut_vt {
     int mouse_row, mouse_col;   /* last cell reported for motion */
     uint16_t attrs;
     struct gut_color fg, bg;
-    int charset;                /* 0 = G0, 1 = G1 */
-    int g_set[2];               /* 0 = ASCII, 1 = DEC line drawing */
+    int charset;                /* active GL slot: 0 = G0 .. 3 = G3 */
+    int g_set[4];               /* per slot: 0 = ASCII, 1 = DEC line drawing */
+    int single_shift;           /* 0, or 2/3: SS2/SS3 for the next glyph */
+    uint32_t last_print;        /* last printed codepoint, for REP */
     uint8_t *tabstops;          /* one per column */
+
+    /* kitty keyboard protocol flags and their push/pop stack */
+    uint8_t kitty_flags;
+    uint8_t kitty_stack[GUT_VT_KITTY_STACK_MAX];
+    int kitty_sp;
+    int modify_other_keys;      /* xterm modifyOtherKeys level */
+
+    /* window title and the XTWINOPS push/pop stack */
+    char *cur_title;
+    char *title_stack[GUT_VT_TITLE_STACK_MAX];
+    int title_sp;
+
+    /* default colors reported for OSC 10/11 queries, 0xRRGGBB order */
+    uint8_t def_fg[3], def_bg[3];
 
     /* alternate screen: the primary content parked while it is active */
     struct gut_cell *alt_saved;
@@ -765,7 +787,9 @@ struct gut_vt {
     int nparam;
     int cur_param;
     int has_digit;
-    int intermed;
+    int intermed;               /* a 0x20-0x2F intermediate byte, or 0 */
+    int priv;                   /* a 0x3C-0x3F private marker, or 0 */
+    unsigned sub;               /* bit i: params[i] follows ':' in its group */
     char *osc;                  /* grows up to GUT_VT_OSC_MAX */
     size_t osc_len, osc_cap;
     int osc_overflow;           /* string too long: dropped at the end */
@@ -807,6 +831,22 @@ GUT_API void gut_vt_feed(struct gut_vt *vt, const char *data, size_t len);
 GUT_API int gut_vt_resize(struct gut_vt *vt, int rows, int cols);
 
 GUT_API unsigned gut_vt_modes(const struct gut_vt *vt);
+
+/** The kitty keyboard protocol flags the program has set, for a host key
+ * encoder that supports them. 0 means the legacy encoding. */
+GUT_API unsigned gut_vt_kitty_flags(const struct gut_vt *vt);
+
+/** The xterm modifyOtherKeys level the program asked for, 0, 1 or 2. */
+GUT_API int gut_vt_modify_other_keys(const struct gut_vt *vt);
+
+/** The default foreground and background colors reported to programs
+ * that query them with OSC 10 and OSC 11. Each is three bytes, red,
+ * green and blue. A host that knows the window colors should set them so
+ * the answers match what is drawn; the defaults are a light grey
+ * foreground on a black background. */
+GUT_API void gut_vt_set_default_colors(struct gut_vt *vt,
+                                       const uint8_t fg[3],
+                                       const uint8_t bg[3]);
 
 /** gut_encode_event() flags matching the current modes. */
 GUT_API int gut_vt_encode_flags(const struct gut_vt *vt);
@@ -3886,6 +3926,8 @@ gut_draw_cell(gut_window *w, const struct gut_cell *c, int row, int col,
                  fg);
     if (c->attrs & GUT_ATTR_STRIKE)
         gut_rect(w, x, y + (float)(w->cell_h / 2), (float)w->cell_w, s, fg);
+    if (c->attrs & GUT_ATTR_OVERLINE)
+        gut_rect(w, x, y + s, (float)w->cell_w, s, fg);
     if (cursor && w->focused) {
         if (cursor == GUT_CURSOR_UNDERLINE + 1)
             gut_rect(w, x, y + (float)w->cell_h - 2.0f * s,
@@ -5263,9 +5305,12 @@ gut_vt_putchar(struct gut_vt *vt, uint32_t cp, int width)
 static void
 gut_vt_print(struct gut_vt *vt, uint32_t cp)
 {
+    int slot = vt->single_shift ? vt->single_shift : vt->charset;
     int w;
 
-    if (vt->g_set[vt->charset] == 1 && cp >= 0x5F && cp <= 0x7E)
+    vt->single_shift = 0;
+    vt->last_print = cp;
+    if (vt->g_set[slot] == 1 && cp >= 0x5F && cp <= 0x7E)
         cp = gut_dec_graphics[cp - 0x5F];
     w = gut_rune_width(cp);
     if (w < 0)
@@ -5321,6 +5366,54 @@ gut_vt_param(const struct gut_vt *vt, int idx, int def)
     return def;
 }
 
+/* A color spec after SGR 38, 48 or 58. The selector is at idx; the
+ * subtype 5 (indexed) or 2 (direct RGB) and its arguments follow, joined
+ * either by ';' (the legacy form) or by ':' (the ITU form, which may
+ * carry an extra color space id before the RGB triple). dst takes the
+ * color, or is NULL to parse and discard. Returns the index of the last
+ * param consumed, so the caller advances past the whole group. */
+static int
+gut_vt_sgr_color(struct gut_vt *vt, int idx, struct gut_color *dst)
+{
+    int colon = (idx + 1 < vt->nparam) &&
+                (vt->sub & (1u << (unsigned)(idx + 1)));
+    int sub = vt->params[idx + 1 < vt->nparam ? idx + 1 : idx];
+    int last = idx;
+
+    if (colon) {
+        /* count the colon group: selector plus its subparameters */
+        int end = idx + 1;
+
+        while (end + 1 < vt->nparam && (vt->sub & (1u << (unsigned)(end + 1))))
+            end++;
+        if (sub == 5 && idx + 2 <= end) {
+            if (dst)
+                *dst = gut_color_indexed(vt->params[idx + 2]);
+        } else if (sub == 2) {
+            /* 38:2:cs:r:g:b has a color space, 38:2:r:g:b omits it */
+            int base = (end - idx >= 5) ? idx + 3 : idx + 2;
+
+            if (dst && base + 2 <= end)
+                *dst = gut_color_rgb(vt->params[base] & 0xFF,
+                                     vt->params[base + 1] & 0xFF,
+                                     vt->params[base + 2] & 0xFF);
+        }
+        return end;
+    }
+    if (sub == 5 && idx + 2 < vt->nparam) {
+        if (dst)
+            *dst = gut_color_indexed(vt->params[idx + 2]);
+        last = idx + 2;
+    } else if (sub == 2 && idx + 4 < vt->nparam) {
+        if (dst)
+            *dst = gut_color_rgb(vt->params[idx + 2] & 0xFF,
+                                 vt->params[idx + 3] & 0xFF,
+                                 vt->params[idx + 4] & 0xFF);
+        last = idx + 4;
+    }
+    return last;
+}
+
 static void
 gut_vt_sgr(struct gut_vt *vt)
 {
@@ -5342,12 +5435,25 @@ gut_vt_sgr(struct gut_vt *vt)
         case 1: vt->attrs |= GUT_ATTR_BOLD; break;
         case 2: vt->attrs |= GUT_ATTR_DIM; break;
         case 3: vt->attrs |= GUT_ATTR_ITALIC; break;
-        case 4: vt->attrs |= GUT_ATTR_UNDERLINE; break;
+        case 4:
+            /* 4:0 turns underline off, any other subparameter (single,
+             * double, curly, dotted, dashed) draws as an underline */
+            if (i + 1 < vt->nparam && (vt->sub & (1u << (unsigned)(i + 1)))) {
+                if (vt->params[i + 1] == 0)
+                    vt->attrs &= (uint16_t)~GUT_ATTR_UNDERLINE;
+                else
+                    vt->attrs |= GUT_ATTR_UNDERLINE;
+                i++;
+            } else {
+                vt->attrs |= GUT_ATTR_UNDERLINE;
+            }
+            break;
         case 5: vt->attrs |= GUT_ATTR_BLINK; break;
+        case 6: vt->attrs |= GUT_ATTR_BLINK; break;  /* rapid blink */
         case 7: vt->attrs |= GUT_ATTR_REVERSE; break;
         case 8: vt->attrs |= GUT_ATTR_HIDDEN; break;
         case 9: vt->attrs |= GUT_ATTR_STRIKE; break;
-        case 21: vt->attrs &= (uint16_t)~GUT_ATTR_BOLD; break;
+        case 21: vt->attrs |= GUT_ATTR_UNDERLINE; break; /* double underline */
         case 22: vt->attrs &= (uint16_t)~(GUT_ATTR_BOLD | GUT_ATTR_DIM); break;
         case 23: vt->attrs &= (uint16_t)~GUT_ATTR_ITALIC; break;
         case 24: vt->attrs &= (uint16_t)~GUT_ATTR_UNDERLINE; break;
@@ -5355,23 +5461,14 @@ gut_vt_sgr(struct gut_vt *vt)
         case 27: vt->attrs &= (uint16_t)~GUT_ATTR_REVERSE; break;
         case 28: vt->attrs &= (uint16_t)~GUT_ATTR_HIDDEN; break;
         case 29: vt->attrs &= (uint16_t)~GUT_ATTR_STRIKE; break;
-        case 38:
-        case 48: {
-            struct gut_color *dst = p == 38 ? &vt->fg : &vt->bg;
-
-            if (i + 2 < vt->nparam && vt->params[i + 1] == 5) {
-                *dst = gut_color_indexed(vt->params[i + 2]);
-                i += 2;
-            } else if (i + 4 < vt->nparam && vt->params[i + 1] == 2) {
-                *dst = gut_color_rgb(vt->params[i + 2] & 0xFF,
-                                     vt->params[i + 3] & 0xFF,
-                                     vt->params[i + 4] & 0xFF);
-                i += 4;
-            }
-            break;
-        }
+        case 38: i = gut_vt_sgr_color(vt, i, &vt->fg); break;
+        case 48: i = gut_vt_sgr_color(vt, i, &vt->bg); break;
+        case 58: i = gut_vt_sgr_color(vt, i, NULL); break; /* underline color */
+        case 59: break;                                    /* default u-color */
         case 39: vt->fg = gut_color_default(); break;
         case 49: vt->bg = gut_color_default(); break;
+        case 53: vt->attrs |= GUT_ATTR_OVERLINE; break;
+        case 55: vt->attrs &= (uint16_t)~GUT_ATTR_OVERLINE; break;
         default:
             if (p >= 30 && p <= 37)
                 vt->fg = gut_color_indexed(p - 30);
@@ -5487,6 +5584,7 @@ gut_vt_decset(struct gut_vt *vt, int n, int on)
 
     switch (n) {
     case 1: bit = GUT_VT_MODE_APP_CURSOR; break;
+    case 5: bit = GUT_VT_MODE_REVERSE; break;
     case 6:
         bit = GUT_VT_MODE_ORIGIN;
         vt->row = on ? vt->scroll_top : 0;
@@ -5494,9 +5592,16 @@ gut_vt_decset(struct gut_vt *vt, int n, int on)
         vt->wrap_pending = 0;
         break;
     case 7: bit = GUT_VT_MODE_AUTOWRAP; break;
+    case 12: bit = GUT_VT_MODE_CURSOR_BLINK; break;
     case 80: bit = GUT_VT_MODE_SIXEL_DISPLAY; break;
     case 25:
         vt->buf->cursor_visible = on;
+        return;
+    case 1048:
+        if (on)
+            gut_vt_save_cursor(vt);
+        else
+            gut_vt_restore_cursor(vt);
         return;
     case 47:
     case 1047:
@@ -5522,6 +5627,7 @@ gut_vt_decset(struct gut_vt *vt, int n, int on)
     case 1004: bit = GUT_VT_MODE_FOCUS; break;
     case 1006: bit = GUT_VT_MODE_MOUSE_SGR; break;
     case 2004: bit = GUT_VT_MODE_BRACKETPASTE; break;
+    case 2026: bit = GUT_VT_MODE_SYNC; break;
     default:
         return;
     }
@@ -5558,6 +5664,147 @@ gut_vt_graphics_query(struct gut_vt *vt)
 
 #endif /* GUTERM_NO_SIXEL */
 
+/* strdup for the VT layer, which builds without the window code where
+ * gut_strdup lives. Returns NULL for a NULL or failed copy. */
+static char *
+gut_vt_strdup(const char *s)
+{
+    size_t n;
+    char *p;
+
+    if (!s)
+        return NULL;
+    n = strlen(s) + 1;
+    p = malloc(n);
+    if (p)
+        memcpy(p, s, n);
+    return p;
+}
+
+/* DECSTR, a soft reset: attributes, modes, charset and scroll region
+ * return to their power-on state and the cursor goes home, but the
+ * screen and scrollback are kept. */
+static void
+gut_vt_soft_reset(struct gut_vt *vt)
+{
+    vt->attrs = 0;
+    vt->fg = gut_color_default();
+    vt->bg = gut_color_default();
+    vt->modes &= ~(GUT_VT_MODE_INSERT | GUT_VT_MODE_ORIGIN);
+    vt->modes |= GUT_VT_MODE_AUTOWRAP;
+    vt->charset = 0;
+    vt->g_set[0] = vt->g_set[1] = vt->g_set[2] = vt->g_set[3] = 0;
+    vt->single_shift = 0;
+    vt->scroll_top = 0;
+    vt->scroll_bot = vt->buf->rows;
+    vt->row = 0;
+    vt->col = 0;
+    vt->wrap_pending = 0;
+    vt->buf->cursor_visible = 1;
+    memset(&vt->saved, 0, sizeof(vt->saved));
+}
+
+/* Remember the title and hand it to the callback. */
+static void
+gut_vt_set_title(struct gut_vt *vt, const char *s)
+{
+    char *dup = gut_vt_strdup(s);
+
+    free(vt->cur_title);
+    vt->cur_title = dup;
+    if (vt->title)
+        vt->title(vt->title_ctx, s ? s : "");
+}
+
+/* XTWINOPS 22 t: save the title on a stack, dropping the oldest when it
+ * is full so a program that only ever pushes cannot grow it. */
+static void
+gut_vt_title_push(struct gut_vt *vt)
+{
+    char *dup = gut_vt_strdup(vt->cur_title);
+
+    if (vt->title_sp == GUT_VT_TITLE_STACK_MAX) {
+        free(vt->title_stack[0]);
+        memmove(vt->title_stack, vt->title_stack + 1,
+                sizeof(vt->title_stack[0]) * (GUT_VT_TITLE_STACK_MAX - 1));
+        vt->title_sp--;
+    }
+    vt->title_stack[vt->title_sp++] = dup;
+}
+
+/* XTWINOPS 23 t: restore the title the matching push saved. */
+static void
+gut_vt_title_pop(struct gut_vt *vt)
+{
+    char *s;
+
+    if (vt->title_sp == 0)
+        return;
+    s = vt->title_stack[--vt->title_sp];
+    gut_vt_set_title(vt, s);
+    free(s);
+    vt->title_stack[vt->title_sp] = NULL;
+}
+
+/* The current state of a mode for DECRQM, 0 unrecognized, 1 set, 2
+ * reset. priv selects DEC private modes over the ANSI ones. */
+static int
+gut_vt_mode_state(const struct gut_vt *vt, int n, int priv)
+{
+    unsigned bit = 0;
+
+    if (!priv) {
+        if (n == 4)
+            return (vt->modes & GUT_VT_MODE_INSERT) ? 1 : 2;
+        return 0;
+    }
+    switch (n) {
+    case 1: bit = GUT_VT_MODE_APP_CURSOR; break;
+    case 5: bit = GUT_VT_MODE_REVERSE; break;
+    case 6: bit = GUT_VT_MODE_ORIGIN; break;
+    case 7: bit = GUT_VT_MODE_AUTOWRAP; break;
+    case 12: bit = GUT_VT_MODE_CURSOR_BLINK; break;
+    case 25: return vt->buf->cursor_visible ? 1 : 2;
+    case 47: case 1047: case 1049:
+        bit = GUT_VT_MODE_ALTSCREEN; break;
+    case 80: bit = GUT_VT_MODE_SIXEL_DISPLAY; break;
+    case 1000: case 1002: case 1003:
+        return vt->mouse_mode == n ? 1 : 2;
+    case 1004: bit = GUT_VT_MODE_FOCUS; break;
+    case 1006: bit = GUT_VT_MODE_MOUSE_SGR; break;
+    case 2004: bit = GUT_VT_MODE_BRACKETPASTE; break;
+    case 2026: bit = GUT_VT_MODE_SYNC; break;
+    default: return 0;
+    }
+    return (vt->modes & bit) ? 1 : 2;
+}
+
+/* DECRQM: answer a program asking whether a mode is set. */
+static void
+gut_vt_decrqm(struct gut_vt *vt, int priv)
+{
+    int n = gut_vt_param(vt, 0, 0);
+    int st = gut_vt_mode_state(vt, n, priv);
+    char rep[32];
+    int len = snprintf(rep, sizeof(rep), "\033[%s%d;%d$y",
+                       priv ? "?" : "", n, st);
+
+    gut_vt_reply_str(vt, rep, (size_t)len);
+}
+
+/* kitty keyboard: replace, set or clear bits of the active flags. */
+static void
+gut_vt_kitty_set(struct gut_vt *vt, int flags, int mode)
+{
+    flags &= 0x1F;
+    if (mode == 2)
+        vt->kitty_flags |= (uint8_t)flags;
+    else if (mode == 3)
+        vt->kitty_flags &= (uint8_t)~flags;
+    else
+        vt->kitty_flags = (uint8_t)flags;
+}
+
 static void
 gut_vt_csi(struct gut_vt *vt, int final)
 {
@@ -5566,14 +5813,65 @@ gut_vt_csi(struct gut_vt *vt, int final)
     int n, m;
     char rep[32];
 
-    if (vt->intermed == '?') {
-        if (final == 'h' || final == 'l')
+    /* DEC private sequences, marked by '?' */
+    if (vt->priv == '?') {
+        if (vt->intermed == '$' && final == 'p') {
+            gut_vt_decrqm(vt, 1);               /* DECRQM */
+        } else if (vt->intermed != 0) {
+            return;
+        } else if (final == 'h' || final == 'l') {
             for (int i = 0; i < vt->nparam; i++)
                 gut_vt_decset(vt, vt->params[i], final == 'h');
+        } else if (final == 'u') {
+            /* kitty keyboard: report the active flags */
+            n = snprintf(rep, sizeof(rep), "\033[?%uu", vt->kitty_flags);
+            gut_vt_reply_str(vt, rep, (size_t)n);
+        } else if (final == 'm' && gut_vt_param(vt, 0, 0) == 4) {
+            /* XTQMODKEYS: report the modifyOtherKeys level */
+            n = snprintf(rep, sizeof(rep), "\033[>4;%dm",
+                         vt->modify_other_keys);
+            gut_vt_reply_str(vt, rep, (size_t)n);
+        }
 #ifndef GUTERM_NO_SIXEL
         else if (final == 'S')
             gut_vt_graphics_query(vt);
 #endif
+        return;
+    }
+    /* secondary device attributes and the kitty keyboard stack, '>' */
+    if (vt->priv == '>') {
+        if (final == 'c') {
+            /* DA2: a VT220-class terminal, firmware version 0 */
+            gut_vt_reply_str(vt, "\033[>1;0;0c", 9);
+        } else if (final == 'u') {
+            /* kitty keyboard: push the active flags */
+            if (vt->kitty_sp < GUT_VT_KITTY_STACK_MAX)
+                vt->kitty_stack[vt->kitty_sp++] = vt->kitty_flags;
+            gut_vt_kitty_set(vt, gut_vt_param(vt, 0, 0), 1);
+        } else if (final == 'm' && gut_vt_param(vt, 0, 0) == 4) {
+            /* XTMODKEYS: set the modifyOtherKeys level */
+            vt->modify_other_keys = gut_vt_param(vt, 1, 0);
+        }
+        return;
+    }
+    /* tertiary device attributes and kitty pop, '=' */
+    if (vt->priv == '=') {
+        if (final == 'c') {
+            /* DA3: a device id as eight hex digits */
+            gut_vt_reply_str(vt, "\033P!|00000000\033\\", 14);
+        } else if (final == 'u') {
+            /* kitty keyboard: set flags in place */
+            gut_vt_kitty_set(vt, gut_vt_param(vt, 0, 0),
+                             gut_vt_param(vt, 1, 1));
+        }
+        return;
+    }
+    if (vt->priv == '<') {
+        if (final == 'u') {
+            /* kitty keyboard: pop the flag stack */
+            for (n = gut_vt_param(vt, 0, 1); n > 0 && vt->kitty_sp > 0; n--)
+                vt->kitty_flags = vt->kitty_stack[--vt->kitty_sp];
+        }
         return;
     }
     if (vt->intermed == ' ' && final == 'q') {
@@ -5581,6 +5879,14 @@ gut_vt_csi(struct gut_vt *vt, int final)
         b->cursor_shape = (n == 3 || n == 4) ? GUT_CURSOR_UNDERLINE
                         : (n == 5 || n == 6) ? GUT_CURSOR_BAR
                         : GUT_CURSOR_BLOCK;
+        return;
+    }
+    if (vt->intermed == '!' && final == 'p') {
+        gut_vt_soft_reset(vt);                  /* DECSTR */
+        return;
+    }
+    if (vt->intermed == '$' && final == 'p') {
+        gut_vt_decrqm(vt, 0);                   /* DECRQM, ANSI modes */
         return;
     }
     if (vt->intermed != 0)
@@ -5666,6 +5972,34 @@ gut_vt_csi(struct gut_vt *vt, int final)
     case '@':
         gut_vt_insert_chars(vt, gut_vt_param(vt, 0, 1));
         break;
+    case 'a':                   /* HPR: move right, relative */
+        vt->col += gut_vt_param(vt, 0, 1);
+        gut_vt_clamp(vt);
+        break;
+    case 'e':                   /* VPR: move down, relative */
+        vt->row += gut_vt_param(vt, 0, 1);
+        gut_vt_clamp(vt);
+        break;
+    case 'I':                   /* CHT: cursor forward tabulation */
+        for (n = gut_vt_param(vt, 0, 1); n > 0; n--)
+            vt->col = gut_vt_tab_next(vt, vt->col);
+        vt->wrap_pending = 0;
+        break;
+    case 'b':                   /* REP: repeat the last printed glyph */
+        if (vt->last_print >= 0x20) {
+            uint32_t cp = vt->last_print;
+
+            for (n = gut_vt_param(vt, 0, 1); n > 0; n--)
+                gut_vt_print(vt, cp);
+        }
+        break;
+    case 't':                   /* XTWINOPS: only the title stack */
+        n = gut_vt_param(vt, 0, 0);
+        if (n == 22)
+            gut_vt_title_push(vt);
+        else if (n == 23)
+            gut_vt_title_pop(vt);
+        break;
     case 'c':
         if (gut_vt_param(vt, 0, 0) == 0)
 #ifndef GUTERM_NO_SIXEL
@@ -5742,13 +6076,31 @@ gut_vt_csi(struct gut_vt *vt, int final)
 static void
 gut_vt_esc(struct gut_vt *vt, int final)
 {
-    if (vt->intermed == '(' || vt->intermed == ')') {
-        int g = vt->intermed == '(' ? 0 : 1;
+    /* charset designation: ESC ( ) * + pick the set for slots G0..G3 */
+    if (vt->intermed == '(' || vt->intermed == ')' ||
+        vt->intermed == '*' || vt->intermed == '+') {
+        int g = vt->intermed == '(' ? 0 : vt->intermed == ')' ? 1
+              : vt->intermed == '*' ? 2 : 3;
 
-        if (final == 'B')
-            vt->g_set[g] = 0;
-        else if (final == '0')
-            vt->g_set[g] = 1;
+        if (final == '0')
+            vt->g_set[g] = 1;       /* DEC special line drawing */
+        else
+            vt->g_set[g] = 0;       /* ASCII, UK and the rest draw as ASCII */
+        return;
+    }
+    if (vt->intermed == '#') {
+        if (final == '8') {
+            /* DECALN: fill the screen with 'E' to align the display */
+            struct gut_buf *b = vt->buf;
+
+            for (int i = 0; i < b->rows * b->cols; i++)
+                gut_buf_put(b, i / b->cols, i % b->cols, 'E',
+                            gut_color_default(), gut_color_default(), 0);
+            vt->row = 0;
+            vt->col = 0;
+            vt->wrap_pending = 0;
+        }
+        /* ESC # 3/4/5/6 (double width and height lines) draw as normal */
         return;
     }
     if (vt->intermed != 0)
@@ -5764,6 +6116,10 @@ gut_vt_esc(struct gut_vt *vt, int final)
         break;
     case 'H': vt->tabstops[vt->col] = 1; break;
     case 'M': gut_vt_reverse_index(vt); vt->wrap_pending = 0; break;
+    case 'N': vt->single_shift = 2; break;      /* SS2 */
+    case 'O': vt->single_shift = 3; break;      /* SS3 */
+    case 'n': vt->charset = 2; break;           /* LS2 */
+    case 'o': vt->charset = 3; break;           /* LS3 */
     case '=': vt->modes |= GUT_VT_MODE_APP_KEYPAD; break;
     case '>': vt->modes &= ~GUT_VT_MODE_APP_KEYPAD; break;
     case 'c': gut_vt_reset(vt); break;
@@ -5924,10 +6280,25 @@ gut_vt_osc(struct gut_vt *vt)
     if (vt->osc_overflow)
         return;
     vt->osc[len] = '\0';    /* the buffer keeps a spare byte */
-    if ((num == 0 || num == 2) && vt->title)
-        vt->title(vt->title_ctx, semi);
-    else if (num == 52)
+    if (num == 0 || num == 1 || num == 2) {
+        /* 0 sets icon and title, 1 only the icon, 2 only the title. The
+         * icon name has no home here, so treat 1 as a no-op. */
+        if (num != 1)
+            gut_vt_set_title(vt, semi);
+    } else if (num == 10 || num == 11) {
+        /* report the default foreground or background on a "?" query */
+        if (semi[0] == '?') {
+            const uint8_t *c = num == 10 ? vt->def_fg : vt->def_bg;
+            char r[48];
+            int rl = snprintf(r, sizeof(r),
+                              "\033]%d;rgb:%02x%02x/%02x%02x/%02x%02x\033\\",
+                              num, c[0], c[0], c[1], c[1], c[2], c[2]);
+
+            gut_vt_reply_str(vt, r, (size_t)rl);
+        }
+    } else if (num == 52) {
         gut_vt_osc52(vt, semi, len - (size_t)(semi - data));
+    }
 }
 
 /* Append to the OSC string, growing the buffer up to the limit. */
@@ -6014,6 +6385,8 @@ gut_vt_csi_reset(struct gut_vt *vt)
     vt->cur_param = 0;
     vt->has_digit = 0;
     vt->intermed = 0;
+    vt->priv = 0;
+    vt->sub = 0;
 }
 
 static void
@@ -6149,7 +6522,7 @@ gut_vt_byte(struct gut_vt *vt, unsigned char c)
             gut_vt_finish_param(vt);
             vt->state = GUT_ST_CSI_PARAM;
         } else if (c >= 0x3C && c <= 0x3F) {
-            vt->intermed = c;
+            vt->priv = c;
             vt->state = GUT_ST_CSI_PARAM;
         } else if (c >= 0x20 && c <= 0x2F) {
             vt->intermed = c;
@@ -6169,6 +6542,9 @@ gut_vt_byte(struct gut_vt *vt, unsigned char c)
             vt->has_digit = 1;
         } else if (c == ';' || c == ':') {
             gut_vt_finish_param(vt);
+            /* a ':' marks the param that follows as a subparameter */
+            if (c == ':' && vt->nparam < GUT_VT_MAX_PARAMS)
+                vt->sub |= 1u << (unsigned)vt->nparam;
         } else if (c >= 0x20 && c <= 0x2F) {
             gut_vt_finish_param(vt);
             vt->intermed = c;
@@ -6272,6 +6648,20 @@ gut_vt_reset(struct gut_vt *vt)
     vt->charset = 0;
     vt->g_set[0] = 0;
     vt->g_set[1] = 0;
+    vt->g_set[2] = 0;
+    vt->g_set[3] = 0;
+    vt->single_shift = 0;
+    vt->last_print = 0;
+    vt->kitty_flags = 0;
+    vt->kitty_sp = 0;
+    vt->modify_other_keys = 0;
+    for (int i = 0; i < vt->title_sp; i++) {
+        free(vt->title_stack[i]);
+        vt->title_stack[i] = NULL;
+    }
+    vt->title_sp = 0;
+    free(vt->cur_title);
+    vt->cur_title = NULL;
     vt->scroll_top = 0;
     vt->scroll_bot = b->rows;
     vt->row = 0;
@@ -6309,6 +6699,8 @@ gut_vt_init(struct gut_vt *vt, struct gut_buf *buf)
     vt->cell_w = 8;
     vt->cell_h = 16;
 #endif
+    vt->def_fg[0] = vt->def_fg[1] = vt->def_fg[2] = 0xC0;
+    vt->def_bg[0] = vt->def_bg[1] = vt->def_bg[2] = 0x00;
     vt->tabstops = calloc((size_t)buf->cols, 1);
     if (!vt->tabstops)
         return -1;
@@ -6337,6 +6729,11 @@ gut_vt_free(struct gut_vt *vt)
     free(vt->tabstops);
     free(vt->alt_saved);
     free(vt->osc);
+    for (int i = 0; i < vt->title_sp; i++)
+        free(vt->title_stack[i]);
+    vt->title_sp = 0;
+    free(vt->cur_title);
+    vt->cur_title = NULL;
     vt->sb = NULL;
     vt->sb_cap = 0;
     vt->view = 0;
@@ -6519,6 +6916,34 @@ unsigned
 gut_vt_modes(const struct gut_vt *vt)
 {
     return vt->modes;
+}
+
+unsigned
+gut_vt_kitty_flags(const struct gut_vt *vt)
+{
+    return vt->kitty_flags;
+}
+
+int
+gut_vt_modify_other_keys(const struct gut_vt *vt)
+{
+    return vt->modify_other_keys;
+}
+
+void
+gut_vt_set_default_colors(struct gut_vt *vt, const uint8_t fg[3],
+                          const uint8_t bg[3])
+{
+    if (fg) {
+        vt->def_fg[0] = fg[0];
+        vt->def_fg[1] = fg[1];
+        vt->def_fg[2] = fg[2];
+    }
+    if (bg) {
+        vt->def_bg[0] = bg[0];
+        vt->def_bg[1] = bg[1];
+        vt->def_bg[2] = bg[2];
+    }
 }
 
 int

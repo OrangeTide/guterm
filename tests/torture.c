@@ -145,8 +145,11 @@ check_vt(const struct gut_vt *vt)
              (unsigned long)vt->osc_cap);
     if (vt->utf8_len < 0 || vt->utf8_len > 4 || vt->utf8_need > 4)
         FAIL("utf8 state %d/%d", vt->utf8_len, vt->utf8_need);
-    if (vt->charset < 0 || vt->charset > 1)
+    if (vt->charset < 0 || vt->charset > 3)
         FAIL("charset %d", vt->charset);
+    if (vt->single_shift != 0 && vt->single_shift != 2 &&
+        vt->single_shift != 3)
+        FAIL("single_shift %d", vt->single_shift);
     if (vt->saved.row < 0 || vt->saved.col < 0)
         FAIL("saved cursor %d,%d", vt->saved.row, vt->saved.col);
     if (vt->sb_len < 0 || vt->sb_len > vt->sb_cap)

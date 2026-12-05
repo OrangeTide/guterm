@@ -155,8 +155,12 @@ Windows and macOS are expected to take.
 
 Not yet done:
 
-- The kitty keyboard protocol and XTWINOPS in the VT layer.
-- Blink is accepted but drawn as normal text.
+- Encoding keys in the kitty keyboard and modifyOtherKeys forms. The VT
+  layer tracks the flags a program sets, but the input encoder still
+  sends the legacy sequences, and XTWINOPS beyond the title stack is not
+  implemented.
+- Blink, reverse video and cursor blink are accepted but drawn as normal
+  text.
 - Combining characters are dropped; wide characters use two cells but
   the built-in font has no CJK glyphs, so they draw as `?`.
 - Windows and macOS have not run on real hardware. The Windows build

@@ -20,14 +20,21 @@ things.
 
 ## VT layer
 
-- Kitty keyboard protocol.
-- XTWINOPS.
+- Encoding keys in the kitty keyboard and modifyOtherKeys forms. The
+  parser tracks the flags a program sets and reports them back, but the
+  input encoder still sends only the legacy sequences.
+- XTWINOPS beyond the title stack: the resize, move and report
+  operations. CSI 22 t and CSI 23 t already push and pop the title.
 - Mouse report modes 1005 (UTF-8) and 1015 (urxvt). Only 1000, 1002,
   1003 and 1006 are recognised.
 - Scrollback reflow on a width change. Stored lines are clipped or
   padded today.
 - Combining characters are dropped.
-- Blink is accepted but drawn as normal text.
+- Reverse video (DECSCNM), cursor blink and the blink attribute are
+  tracked or stored but drawn as normal text, as are double width and
+  height lines.
+- National replacement character sets, left and right margins, and
+  rectangular area operations are not implemented.
 
 ## Window and renderer
 

@@ -1025,47 +1025,78 @@ over it when the view returns to 0.
 
 ### What is interpreted
 
+The parser is a VT500 state machine that recognises at least every
+sequence of a VT220 and the common xterm extensions on top. It is built
+to be a superset of the emulators in the sibling `lumi` and `birdie`
+projects.
+
 Printing: UTF-8 with U+FFFD for malformed input, East Asian wide
-characters taking two cells, DEC special graphics when the G0 or G1 set
+characters taking two cells, DEC special graphics when the active set
 selects line drawing, auto wrap with the deferred wrap at the last column
-that programs expect, insert mode.
+that programs expect, insert mode, and REP that repeats the last glyph.
 
 Controls: BEL, BS, HT, LF, VT, FF, CR, SO, SI.
 
-Cursor: CUU, CUD, CUF, CUB, CNL, CPL, CHA, HPA, CUP, HVP, VPA, CBT, save
-and restore with both DECSC/DECRC and SCOSC/SCORC, IND, RI, NEL.
+Cursor: CUU, CUD, CUF, CUB, CNL, CPL, CHA, HPA, HPR, VPR, CUP, HVP, VPA,
+CHT, CBT, save and restore with both DECSC/DECRC and SCOSC/SCORC, IND,
+RI, NEL.
 
 Erasing and editing: ED including ED 3 that clears the scrollback, EL,
-ECH, ICH, DCH, IL, DL, SU, SD.
+ECH, ICH, DCH, IL, DL, SU, SD, and DECALN which fills the screen for
+alignment.
 
 Attributes: SGR with bold, dim, italic, underline, blink, reverse,
-hidden, strike, the 8 and 16 color sets, 256 colors and 24 bit color.
+hidden, strike and overline, the 8 and 16 color sets, 256 colors and 24
+bit color. The 38, 48 and 58 color selectors take both the legacy
+semicolon form and the ITU colon form, with or without the color space
+id, and the underline style sub parameter of SGR 4 is accepted. Double
+underline (SGR 21) draws as a single underline and the underline color
+(SGR 58) is parsed but not drawn.
+
+Charsets: the four slots G0 to G3, designated with ESC `(` `)` `*` `+`,
+selected into GL with SI, SO and the locking shifts LS2 and LS3, and for
+a single glyph with the single shifts SS2 and SS3. ASCII and the DEC
+special line drawing set are the two that differ; the national sets draw
+as ASCII.
 
 Modes: DECSTBM scroll region, DECOM origin mode, DECAWM auto wrap, IRM
 insert mode, DECTCEM cursor visibility, DECSCUSR cursor shape, DECCKM
 application cursor keys, DECKPAM application keypad, bracketed paste,
 mouse tracking modes 1000, 1002 and 1003 with the SGR encoding 1006,
-focus reporting 1004, and the alternate screen via 47, 1047 and 1049
-with the primary screen parked and restored.
+focus reporting 1004, reverse video 5, cursor blink 12, synchronized
+output 2026, and the alternate screen via 47, 1047, 1048 and 1049 with
+the primary screen parked and restored. DECSTR performs a soft reset and
+DECRQM reports whether a mode is set.
 
 Tabs: HTS, TBC for one stop and for all.
 
-Reports: DA1 answers as a VT100 with advanced video and sixel
-graphics, DSR 5 and 6 answer status and cursor position, and
-XTSMGRAPHICS answers the color register count and the pixel area a
-picture may cover. RIS performs a full reset.
+Reports: DA1 answers as a VT100 with advanced video and sixel graphics,
+DA2 as a VT220 and DA3 with a device id, DSR 5 and 6 answer status and
+cursor position, and XTSMGRAPHICS answers the color register count and
+the pixel area a picture may cover. RIS performs a full reset.
 
-OSC 0 and 2 set the title and OSC 52 reaches the clipboard, both
-through callbacks. Sixel pictures are placed on the screen, see below.
-Other OSC, other DCS, APC, PM and SOS strings, and unknown CSI and ESC
-sequences are consumed and ignored, so a program
+Keyboard and window: the kitty keyboard protocol flags are tracked with
+their push, pop, set and query sequences and read back through
+`gut_vt_kitty_flags`; xterm modifyOtherKeys is set and queried and read
+through `gut_vt_modify_other_keys`; and the XTWINOPS title stack, CSI 22
+t and CSI 23 t, saves and restores the title.
+
+OSC 0, 1 and 2 set the title and OSC 52 reaches the clipboard, both
+through callbacks; OSC 10 and 11 answer a query for the default colors,
+which `gut_vt_set_default_colors` sets. Sixel pictures are placed on the
+screen, see below. Other OSC, other DCS, APC, PM and SOS strings, and
+unknown CSI and ESC sequences are consumed and ignored, so a program
 that emits sequences the emulator does not know still displays sanely.
 An OSC string is kept up to `GUT_VT_OSC_MAX`, one mebibyte; a longer
 one is dropped whole.
 
-Not implemented: kitty keyboard protocol, XTWINOPS, character set
-designations other than ASCII and line drawing, and combining
-characters, which are dropped.
+Not implemented: encoding keys in the kitty or modifyOtherKeys forms
+(the flags are tracked, the input encoder in section 8 still sends the
+legacy sequences), the XTWINOPS resize and report operations, mouse
+report encodings 1005 and 1015, national replacement character sets,
+double width and height lines, left and right margins, rectangular area
+operations, and combining characters, which are dropped. Reverse video,
+cursor blink and blink are tracked or stored but drawn as normal text.
 
 ### Pictures
 
@@ -1118,8 +1149,29 @@ to the pseudo terminal. Without a reply callback those queries go
 unanswered, which well behaved programs treat as unsupported.
 
 The title callback receives the string from OSC 0 or 2; passing it to
-`gut_set_title()` is the usual action. The bell callback fires on BEL and
-does nothing by itself.
+`gut_set_title()` is the usual action. The CSI 22 t and CSI 23 t window
+operations push and pop the title on an internal stack, so the callback
+also fires with the restored title on a pop. The bell callback fires on
+BEL and does nothing by itself.
+
+```c
+unsigned gut_vt_kitty_flags(const struct gut_vt *vt);
+int gut_vt_modify_other_keys(const struct gut_vt *vt);
+void gut_vt_set_default_colors(struct gut_vt *vt,
+                               const uint8_t fg[3], const uint8_t bg[3]);
+```
+
+A program may ask for the kitty keyboard protocol or xterm
+modifyOtherKeys. The emulator tracks what it asked for;
+`gut_vt_kitty_flags` and `gut_vt_modify_other_keys` read it back for a
+host key encoder that supports those protocols. The built-in encoder of
+section 8 ignores them and keeps to the legacy sequences.
+
+`gut_vt_set_default_colors` sets the foreground and background, each
+three bytes of red, green and blue, that the emulator reports when a
+program queries them with OSC 10 or OSC 11. A host that knows its window
+colors should set them so the answers match what it draws; the defaults
+are a light grey on black.
 
 ### OSC 52 clipboard
 

@@ -1397,6 +1397,137 @@ test_vt_images(void)
     gut_buf_free(&b);
 }
 
+/* The sequences added to make the parser a superset of the lumi and
+ * birdie emulators, plus the standard gaps filled alongside them. */
+static void
+test_vt_extra(void)
+{
+    struct gut_buf b;
+    struct gut_vt vt;
+    uint8_t fg[3] = { 0x12, 0x34, 0x56 };
+
+    CHECK(gut_buf_init(&b, 5, 40) == 0);
+    CHECK(gut_vt_init(&vt, &b) == 0);
+    gut_vt_set_title_cb(&vt, title_cb, NULL);
+    gut_vt_set_reply(&vt, reply_cb, NULL);
+
+    /* REP repeats the last printed glyph */
+    feed(&vt, "\033[2J\033[Ha\033[3b");
+    CHECK(strcmp(row_text(&b, 0), "aaaa") == 0);
+
+    /* CHT walks forward over tab stops, CBT walks back */
+    feed(&vt, "\033[H\033[2I");
+    CHECK(vt.col == 16);
+    feed(&vt, "\033[Z");
+    CHECK(vt.col == 8);
+
+    /* HPR and VPR move relative */
+    feed(&vt, "\033[H\033[5a\033[2e");
+    CHECK(vt.col == 5 && vt.row == 2);
+
+    /* DECSTR soft reset clears attributes and private modes */
+    feed(&vt, "\033[1m\033[?6h\033[4h\033[!p");
+    CHECK(vt.attrs == 0);
+    CHECK(!(gut_vt_modes(&vt) & GUT_VT_MODE_ORIGIN));
+    CHECK(!(gut_vt_modes(&vt) & GUT_VT_MODE_INSERT));
+    CHECK(gut_vt_modes(&vt) & GUT_VT_MODE_AUTOWRAP);
+
+    /* secondary and tertiary device attributes */
+    last_reply[0] = '\0';
+    feed(&vt, "\033[>c");
+    CHECK(strcmp(last_reply, "\033[>1;0;0c") == 0);
+    last_reply[0] = '\0';
+    feed(&vt, "\033[=c");
+    CHECK(strcmp(last_reply, "\033P!|00000000\033\\") == 0);
+
+    /* DECRQM reports mode state, private and ANSI */
+    last_reply[0] = '\0';
+    feed(&vt, "\033[?7$p");
+    CHECK(strcmp(last_reply, "\033[?7;1$y") == 0);
+    feed(&vt, "\033[?7l");
+    last_reply[0] = '\0';
+    feed(&vt, "\033[?7$p");
+    CHECK(strcmp(last_reply, "\033[?7;2$y") == 0);
+    feed(&vt, "\033[?7h\033[4h");
+    last_reply[0] = '\0';
+    feed(&vt, "\033[4$p");
+    CHECK(strcmp(last_reply, "\033[4;1$y") == 0);
+    feed(&vt, "\033[4l");
+
+    /* kitty keyboard flags: push, query, set in place, pop */
+    feed(&vt, "\033[>1u");
+    CHECK(gut_vt_kitty_flags(&vt) == 1);
+    last_reply[0] = '\0';
+    feed(&vt, "\033[?u");
+    CHECK(strcmp(last_reply, "\033[?1u") == 0);
+    feed(&vt, "\033[=3;2u");       /* OR in flag 3 -> 1|3 = 3 */
+    CHECK(gut_vt_kitty_flags(&vt) == 3);
+    feed(&vt, "\033[<u");
+    CHECK(gut_vt_kitty_flags(&vt) == 0);
+
+    /* xterm modifyOtherKeys: set then query */
+    feed(&vt, "\033[>4;2m");
+    CHECK(gut_vt_modify_other_keys(&vt) == 2);
+    last_reply[0] = '\0';
+    feed(&vt, "\033[?4m");
+    CHECK(strcmp(last_reply, "\033[>4;2m") == 0);
+
+    /* XTWINOPS title stack: push, change, pop restores */
+    feed(&vt, "\033]2;one\007");
+    CHECK(strcmp(last_title, "one") == 0);
+    feed(&vt, "\033[22t\033]2;two\007");
+    CHECK(strcmp(last_title, "two") == 0);
+    feed(&vt, "\033[23t");
+    CHECK(strcmp(last_title, "one") == 0);
+
+    /* OSC 10 and 11 report the default colors */
+    gut_vt_set_default_colors(&vt, fg, NULL);
+    last_reply[0] = '\0';
+    feed(&vt, "\033]10;?\033\\");
+    CHECK(strcmp(last_reply, "\033]10;rgb:1212/3434/5656\033\\") == 0);
+
+    /* SGR: overline, underline styles, and both RGB forms */
+    feed(&vt, "\033[2J\033[H");
+    feed(&vt, "\033[53mZ");
+    CHECK(b.cells[0].attrs & GUT_ATTR_OVERLINE);
+    feed(&vt, "\033[0m\033[4:3mY");
+    CHECK(b.cells[1].attrs & GUT_ATTR_UNDERLINE);
+    feed(&vt, "\033[4:0mX");
+    CHECK(!(b.cells[2].attrs & GUT_ATTR_UNDERLINE));
+    feed(&vt, "\033[H\033[38:2::10:20:30mA");
+    CHECK(b.cells[0].fg.type == GUT_COLOR_RGB && b.cells[0].fg.r == 10 &&
+          b.cells[0].fg.g == 20 && b.cells[0].fg.b == 30);
+    feed(&vt, "\033[38:2:40:50:60mB");
+    CHECK(b.cells[1].fg.type == GUT_COLOR_RGB && b.cells[1].fg.r == 40);
+    feed(&vt, "\033[38;2;70;80;90mC");
+    CHECK(b.cells[2].fg.type == GUT_COLOR_RGB && b.cells[2].fg.r == 70);
+    feed(&vt, "\033[38:5:3mD");
+    CHECK(b.cells[3].fg.type == GUT_COLOR_INDEXED && b.cells[3].fg.index == 3);
+
+    /* DECALN fills the screen with 'E' */
+    feed(&vt, "\033#8");
+    CHECK(cp_at(&b, 0, 0) == 'E' && cp_at(&b, 4, 39) == 'E');
+
+    /* G2 via single shift, and a locking shift to G2 */
+    feed(&vt, "\033[2J\033[H\033*0");       /* designate DEC graphics into G2 */
+    feed(&vt, "\033Nq");                     /* SS2: next glyph from G2 */
+    CHECK(cp_at(&b, 0, 0) != 'q');
+    feed(&vt, "r");                          /* back to G0 ASCII */
+    CHECK(cp_at(&b, 0, 1) == 'r');
+    feed(&vt, "\033nq");                     /* LS2: lock G2 into GL */
+    CHECK(cp_at(&b, 0, 2) != 'q');
+    feed(&vt, "\033(B\017");                 /* reset G0 and select it */
+
+    /* the new DEC modes are tracked */
+    feed(&vt, "\033[?5h\033[?12h\033[?2026h");
+    CHECK(gut_vt_modes(&vt) & GUT_VT_MODE_REVERSE);
+    CHECK(gut_vt_modes(&vt) & GUT_VT_MODE_CURSOR_BLINK);
+    CHECK(gut_vt_modes(&vt) & GUT_VT_MODE_SYNC);
+
+    gut_vt_free(&vt);
+    gut_buf_free(&b);
+}
+
 int
 main(void)
 {
@@ -1407,6 +1538,7 @@ main(void)
     test_encode();
     test_copy();
     test_vt();
+    test_vt_extra();
     test_scrollback();
     test_mouse_encode();
     test_vt_mouse();
